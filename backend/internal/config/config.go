@@ -420,6 +420,23 @@ type GatewayConfig struct {
 
 	// API-key 账号在客户端未提供 anthropic-beta 时，是否按需自动补齐（默认关闭以保持兼容）
 	InjectBetaForAPIKey bool `mapstructure:"inject_beta_for_apikey"`
+	// ClaudeCodeAttestationToken: 可选的 Claude Code native attestation token（会写入 cch=）
+	ClaudeCodeAttestationToken string `mapstructure:"claude_code_attestation_token"`
+	// ClaudeCodeAttestationPlaceholder: 在未提供 attestation token 时，是否注入 cch=00000 占位符，
+	// 并在请求发出前按最终序列化请求体动态签名
+	ClaudeCodeAttestationPlaceholder bool `mapstructure:"claude_code_attestation_placeholder"`
+	// ClaudeCodeWorkload: 可选的 Claude Code workload 标记（会写入 cc_workload=）
+	ClaudeCodeWorkload string `mapstructure:"claude_code_workload"`
+	// ClaudeCodeEntrypoint: 可选的 Claude Code entrypoint（默认 cli）
+	ClaudeCodeEntrypoint string `mapstructure:"claude_code_entrypoint"`
+	// ClaudeCodeClientApp: 可选的 x-client-app header
+	ClaudeCodeClientApp string `mapstructure:"claude_code_client_app"`
+	// ClaudeCodeAdditionalProtection: 可选的 x-anthropic-additional-protection header
+	ClaudeCodeAdditionalProtection bool `mapstructure:"claude_code_additional_protection"`
+	// ClaudeCodeRemoteContainerID: 可选的 x-claude-remote-container-id header
+	ClaudeCodeRemoteContainerID string `mapstructure:"claude_code_remote_container_id"`
+	// ClaudeCodeRemoteSessionID: 可选的 x-claude-remote-session-id header
+	ClaudeCodeRemoteSessionID string `mapstructure:"claude_code_remote_session_id"`
 
 	// 是否允许对部分 400 错误触发 failover（默认关闭以避免改变语义）
 	FailoverOn400 bool `mapstructure:"failover_on_400"`

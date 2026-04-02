@@ -182,7 +182,7 @@ func TestGatewayService_AnthropicAPIKeyPassthrough_ForwardStreamPreservesBodyAnd
 	require.Empty(t, getHeaderRaw(upstream.lastReq.Header, "cookie"))
 	require.Equal(t, "2023-06-01", getHeaderRaw(upstream.lastReq.Header, "anthropic-version"))
 	require.Equal(t, "interleaved-thinking-2025-05-14", getHeaderRaw(upstream.lastReq.Header, "anthropic-beta"))
-	require.Empty(t, getHeaderRaw(upstream.lastReq.Header, "x-stainless-lang"), "API Key 透传不应注入 OAuth 指纹头")
+	require.Equal(t, claude.DefaultHeaders["X-Stainless-Lang"], getHeaderRaw(upstream.lastReq.Header, "x-stainless-lang"), "API Key 透传应补齐默认 Claude Code 指纹头")
 
 	require.Contains(t, rec.Body.String(), `"cached_tokens":7`)
 	require.NotContains(t, rec.Body.String(), `"cache_read_input_tokens":7`, "透传输出不应被网关改写")
@@ -474,7 +474,9 @@ func TestGatewayService_AnthropicAPIKeyPassthrough_ModelMappingPreservesOtherFie
 
 	sentBody := upstream.lastBody
 	require.Equal(t, "claude-sonnet-4-5-20241022", gjson.GetBytes(sentBody, "model").String(), "model 应被映射")
-	require.Equal(t, "You are a helpful assistant.", gjson.GetBytes(sentBody, "system.0.text").String(), "system 字段不应被修改")
+	require.Equal(t, int64(2), gjson.GetBytes(sentBody, "system.#").Int(), "应在原有 system 前插入 attribution system block")
+	require.Contains(t, gjson.GetBytes(sentBody, "system.0.text").String(), "x-anthropic-billing-header:", "首个 system block 应为 attribution header")
+	require.Equal(t, "You are a helpful assistant.", gjson.GetBytes(sentBody, "system.1.text").String(), "原始 system 字段内容应保留")
 	require.Equal(t, "hello world", gjson.GetBytes(sentBody, "messages.0.content.0.text").String(), "messages 字段不应被修改")
 	require.Equal(t, "enabled", gjson.GetBytes(sentBody, "thinking.type").String(), "thinking 字段不应被修改")
 	require.Equal(t, int64(5000), gjson.GetBytes(sentBody, "thinking.budget_tokens").Int(), "thinking.budget_tokens 不应被修改")
@@ -529,8 +531,10 @@ func TestGatewayService_AnthropicAPIKeyPassthrough_EmptyModelSkipsMapping(t *tes
 
 	err := svc.ForwardCountTokens(context.Background(), c, account, parsed)
 	require.NoError(t, err)
-	// 空模型名时，body 应原样透传，不应触发映射
-	require.Equal(t, body, upstream.lastBody, "空模型名时请求体不应被修改")
+	// 空模型名时不应触发模型映射，但 attribution 仍会被补齐。
+	require.False(t, gjson.GetBytes(upstream.lastBody, "model").Exists(), "空模型名时不应补写 model 字段")
+	require.Equal(t, "hello", gjson.GetBytes(upstream.lastBody, "messages.0.content").String(), "原始消息内容应保留")
+	require.Contains(t, gjson.GetBytes(upstream.lastBody, "system.0.text").String(), "x-anthropic-billing-header:", "应补齐 attribution system block")
 }
 
 func TestGatewayService_AnthropicAPIKeyPassthrough_CountTokens404PassthroughNotError(t *testing.T) {

@@ -244,6 +244,290 @@ func extractSystemPreviewFromBody(body []byte) string {
 	}
 }
 
+func extractFirstUserMessageTextFromBody(body []byte) string {
+	if len(body) == 0 {
+		return ""
+	}
+
+	messages := gjson.GetBytes(body, "messages")
+	if !messages.Exists() || !messages.IsArray() {
+		return ""
+	}
+
+	for _, msg := range messages.Array() {
+		if !strings.EqualFold(msg.Get("role").String(), "user") {
+			continue
+		}
+
+		content := msg.Get("content")
+		switch {
+		case content.Type == gjson.String:
+			return content.String()
+		case content.IsArray():
+			for _, item := range content.Array() {
+				if strings.EqualFold(item.Get("type").String(), "text") {
+					if text := item.Get("text").String(); text != "" {
+						return text
+					}
+				}
+			}
+		}
+	}
+
+	return ""
+}
+
+func hasClaudeBillingHeaderSystemBlock(body []byte) bool {
+	if len(body) == 0 {
+		return false
+	}
+
+	sys := gjson.GetBytes(body, "system")
+	if !sys.Exists() {
+		return false
+	}
+
+	switch {
+	case sys.IsArray():
+		for _, item := range sys.Array() {
+			if !item.IsObject() {
+				continue
+			}
+			if !strings.EqualFold(item.Get("type").String(), "text") {
+				continue
+			}
+			if strings.HasPrefix(strings.TrimSpace(item.Get("text").String()), "x-anthropic-billing-header:") {
+				return true
+			}
+		}
+	case sys.Type == gjson.String:
+		return strings.HasPrefix(strings.TrimSpace(sys.String()), "x-anthropic-billing-header:")
+	}
+
+	return false
+}
+
+func effectiveClaudeCodeUserAgent(userAgent string) string {
+	userAgent = strings.TrimSpace(userAgent)
+	if userAgent != "" {
+		return userAgent
+	}
+	return claude.DefaultHeaders["User-Agent"]
+}
+
+func configuredClaudeCodeAttestationToken(cfg *config.Config) string {
+	if cfg == nil {
+		return ""
+	}
+	if token := strings.TrimSpace(cfg.Gateway.ClaudeCodeAttestationToken); token != "" {
+		return token
+	}
+	if cfg.Gateway.ClaudeCodeAttestationPlaceholder {
+		return "00000"
+	}
+	return ""
+}
+
+func buildClaudeAttributionHeader(body []byte, userAgent string, cfg *config.Config) string {
+	version := ExtractCLIVersion(effectiveClaudeCodeUserAgent(userAgent))
+	if version == "" {
+		version = ExtractCLIVersion(claude.DefaultHeaders["User-Agent"])
+	}
+	if version == "" {
+		return ""
+	}
+
+	entrypoint := "cli"
+	workload := ""
+	attestationToken := configuredClaudeCodeAttestationToken(cfg)
+	if cfg != nil {
+		if v := strings.TrimSpace(cfg.Gateway.ClaudeCodeEntrypoint); v != "" {
+			entrypoint = v
+		}
+		workload = strings.TrimSpace(cfg.Gateway.ClaudeCodeWorkload)
+	}
+
+	fingerprint := claude.ComputeMessageFingerprint(
+		extractFirstUserMessageTextFromBody(body),
+		version,
+	)
+	return claude.BuildBillingHeader(version, entrypoint, fingerprint, attestationToken, workload)
+}
+
+func ensureClaudeAttributionHeader(body []byte, userAgent string, cfg *config.Config) []byte {
+	if len(body) == 0 || hasClaudeBillingHeaderSystemBlock(body) {
+		return body
+	}
+
+	headerText := buildClaudeAttributionHeader(body, userAgent, cfg)
+	if strings.TrimSpace(headerText) == "" {
+		return body
+	}
+
+	block, err := marshalAnthropicSystemTextBlock(headerText, false)
+	if err != nil {
+		return body
+	}
+
+	sys := gjson.GetBytes(body, "system")
+	switch {
+	case !sys.Exists(), sys.Type == gjson.Null:
+		if next, ok := setJSONRawBytes(body, "system", buildJSONArrayRaw([][]byte{block})); ok {
+			return next
+		}
+	case sys.IsArray():
+		items := make([][]byte, 0, len(sys.Array())+1)
+		items = append(items, block)
+		sys.ForEach(func(_, item gjson.Result) bool {
+			items = append(items, []byte(item.Raw))
+			return true
+		})
+		if next, ok := setJSONRawBytes(body, "system", buildJSONArrayRaw(items)); ok {
+			return next
+		}
+	case sys.Type == gjson.String:
+		existing, buildErr := marshalAnthropicSystemTextBlock(sys.String(), false)
+		if buildErr != nil {
+			return body
+		}
+		if next, ok := setJSONRawBytes(body, "system", buildJSONArrayRaw([][]byte{block, existing})); ok {
+			return next
+		}
+	default:
+		if next, ok := setJSONRawBytes(body, "system", buildJSONArrayRaw([][]byte{block})); ok {
+			return next
+		}
+	}
+
+	return body
+}
+
+func findClaudeBillingHeaderAttestationField(body []byte) (path, text string, ok bool) {
+	if len(body) == 0 {
+		return "", "", false
+	}
+
+	sys := gjson.GetBytes(body, "system")
+	if !sys.Exists() {
+		return "", "", false
+	}
+
+	switch {
+	case sys.IsArray():
+		index := 0
+		sys.ForEach(func(_, item gjson.Result) bool {
+			defer func() { index++ }()
+			if !item.IsObject() || !strings.EqualFold(item.Get("type").String(), "text") {
+				return true
+			}
+			textResult := item.Get("text")
+			if textResult.Type != gjson.String {
+				return true
+			}
+			candidate := textResult.String()
+			if !strings.HasPrefix(strings.TrimSpace(candidate), "x-anthropic-billing-header:") {
+				return true
+			}
+			if !claude.HasAttestationPlaceholder(candidate) {
+				return true
+			}
+			path = fmt.Sprintf("system.%d.text", index)
+			text = candidate
+			ok = true
+			return false
+		})
+	case sys.Type == gjson.String:
+		candidate := sys.String()
+		if strings.HasPrefix(strings.TrimSpace(candidate), "x-anthropic-billing-header:") && claude.HasAttestationPlaceholder(candidate) {
+			return "system", candidate, true
+		}
+	}
+
+	return path, text, ok
+}
+
+func signClaudeBillingHeaderAttestation(body []byte) ([]byte, bool) {
+	path, text, ok := findClaudeBillingHeaderAttestationField(body)
+	if !ok {
+		return body, false
+	}
+
+	token := claude.ComputeAttestationToken(body)
+	updatedText := claude.ReplaceAttestationPlaceholder(text, token)
+	if updatedText == text {
+		return body, false
+	}
+	next, updated := setJSONValueBytes(body, path, updatedText)
+	if !updated {
+		return body, false
+	}
+	return next, true
+}
+
+func ensureSignedClaudeAttributionHeader(body []byte, userAgent string, cfg *config.Config) []byte {
+	body = ensureClaudeAttributionHeader(body, userAgent, cfg)
+	// cch must be computed from the final serialized request body after all
+	// gateway-side body rewrites are complete. Only the billing-header block is
+	// mutated; user content containing the same literal must remain untouched.
+	if signedBody, ok := signClaudeBillingHeaderAttestation(body); ok {
+		return signedBody
+	}
+	return body
+}
+
+func applyConfiguredClaudeCodeHeaders(req *http.Request, cfg *config.Config) {
+	if req == nil {
+		return
+	}
+	if req.URL != nil && strings.EqualFold(req.URL.Hostname(), "api.anthropic.com") && getHeaderRaw(req.Header, "x-client-request-id") == "" {
+		setHeaderRaw(req.Header, "x-client-request-id", uuid.NewString())
+	}
+	if cfg == nil {
+		return
+	}
+	if v := strings.TrimSpace(cfg.Gateway.ClaudeCodeClientApp); v != "" && getHeaderRaw(req.Header, "x-client-app") == "" {
+		setHeaderRaw(req.Header, "x-client-app", v)
+	}
+	if cfg.Gateway.ClaudeCodeAdditionalProtection && getHeaderRaw(req.Header, "x-anthropic-additional-protection") == "" {
+		setHeaderRaw(req.Header, "x-anthropic-additional-protection", "true")
+	}
+	if v := strings.TrimSpace(cfg.Gateway.ClaudeCodeRemoteContainerID); v != "" && getHeaderRaw(req.Header, "x-claude-remote-container-id") == "" {
+		setHeaderRaw(req.Header, "x-claude-remote-container-id", v)
+	}
+	if v := strings.TrimSpace(cfg.Gateway.ClaudeCodeRemoteSessionID); v != "" && getHeaderRaw(req.Header, "x-claude-remote-session-id") == "" {
+		setHeaderRaw(req.Header, "x-claude-remote-session-id", v)
+	}
+}
+
+func applyClaudeCodeHeaderDefaults(req *http.Request, cfg *config.Config) {
+	if req == nil {
+		return
+	}
+	if getHeaderRaw(req.Header, "Accept") == "" {
+		setHeaderRaw(req.Header, "Accept", "application/json")
+	}
+	for key, value := range claude.DefaultHeaders {
+		if value == "" {
+			continue
+		}
+		if getHeaderRaw(req.Header, key) == "" {
+			setHeaderRaw(req.Header, resolveWireCasing(key), value)
+		}
+	}
+	applyConfiguredClaudeCodeHeaders(req, cfg)
+}
+
+func syncClaudeCodeSessionHeader(req *http.Request, body []byte) {
+	if req == nil {
+		return
+	}
+	if uid := gjson.GetBytes(body, "metadata.user_id").String(); uid != "" {
+		if parsed := ParseMetadataUserID(uid); parsed != nil {
+			setHeaderRaw(req.Header, "X-Claude-Code-Session-Id", parsed.SessionID)
+		}
+	}
+}
+
 func buildClaudeMimicDebugLine(req *http.Request, body []byte, account *Account, tokenType string, mimicClaudeCode bool) string {
 	if req == nil {
 		return ""
@@ -253,9 +537,14 @@ func buildClaudeMimicDebugLine(req *http.Request, body []byte, account *Account,
 	interesting := []string{
 		"user-agent",
 		"x-app",
+		"x-client-app",
+		"x-claude-remote-container-id",
+		"x-claude-remote-session-id",
 		"anthropic-dangerous-direct-browser-access",
+		"x-anthropic-additional-protection",
 		"anthropic-version",
 		"anthropic-beta",
+		"x-claude-code-session-id",
 		"x-stainless-lang",
 		"x-stainless-package-version",
 		"x-stainless-os",
@@ -361,8 +650,12 @@ var allowedHeaders = map[string]bool{
 	"x-stainless-runtime-version":               true,
 	"x-stainless-helper-method":                 true,
 	"anthropic-dangerous-direct-browser-access": true,
+	"x-anthropic-additional-protection":         true,
 	"anthropic-version":                         true,
 	"x-app":                                     true,
+	"x-client-app":                              true,
+	"x-claude-remote-container-id":              true,
+	"x-claude-remote-session-id":                true,
 	"anthropic-beta":                            true,
 	"accept-language":                           true,
 	"sec-fetch-mode":                            true,
@@ -4940,6 +5233,12 @@ func (s *GatewayService) buildUpstreamRequestAnthropicAPIKeyPassthrough(
 		targetURL = validatedURL + "/v1/messages?beta=true"
 	}
 
+	userAgent := ""
+	if c != nil && c.Request != nil {
+		userAgent = c.Request.Header.Get("User-Agent")
+	}
+	body = ensureSignedClaudeAttributionHeader(body, userAgent, s.cfg)
+
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, targetURL, bytes.NewReader(body))
 	if err != nil {
 		return nil, err
@@ -4971,6 +5270,8 @@ func (s *GatewayService) buildUpstreamRequestAnthropicAPIKeyPassthrough(
 	if getHeaderRaw(req.Header, "anthropic-version") == "" {
 		setHeaderRaw(req.Header, "anthropic-version", "2023-06-01")
 	}
+	applyClaudeCodeHeaderDefaults(req, s.cfg)
+	syncClaudeCodeSessionHeader(req, body)
 
 	return req, nil
 }
@@ -5744,6 +6045,12 @@ func (s *GatewayService) buildUpstreamRequest(ctx context.Context, c *gin.Contex
 		}
 	}
 
+	attributionUA := clientHeaders.Get("User-Agent")
+	if fingerprint != nil && fingerprint.UserAgent != "" {
+		attributionUA = fingerprint.UserAgent
+	}
+	body = ensureSignedClaudeAttributionHeader(body, attributionUA, s.cfg)
+
 	req, err := http.NewRequestWithContext(ctx, "POST", targetURL, bytes.NewReader(body))
 	if err != nil {
 		return nil, err
@@ -5779,9 +6086,7 @@ func (s *GatewayService) buildUpstreamRequest(ctx context.Context, c *gin.Contex
 	if getHeaderRaw(req.Header, "anthropic-version") == "" {
 		setHeaderRaw(req.Header, "anthropic-version", "2023-06-01")
 	}
-	if tokenType == "oauth" {
-		applyClaudeOAuthHeaderDefaults(req)
-	}
+	applyClaudeCodeHeaderDefaults(req, s.cfg)
 
 	// Build effective drop set: merge static defaults with dynamic beta policy filter rules
 	policyFilterSet := s.getBetaPolicyFilterSet(ctx, c, account)
@@ -5822,13 +6127,7 @@ func (s *GatewayService) buildUpstreamRequest(ctx context.Context, c *gin.Contex
 	}
 
 	// 同步 X-Claude-Code-Session-Id 头：取 body 中已处理的 metadata.user_id 的 session_id 覆盖
-	if sessionHeader := getHeaderRaw(req.Header, "X-Claude-Code-Session-Id"); sessionHeader != "" {
-		if uid := gjson.GetBytes(body, "metadata.user_id").String(); uid != "" {
-			if parsed := ParseMetadataUserID(uid); parsed != nil {
-				setHeaderRaw(req.Header, "X-Claude-Code-Session-Id", parsed.SessionID)
-			}
-		}
-	}
+	syncClaudeCodeSessionHeader(req, body)
 
 	// === DEBUG: 打印上游转发请求（headers + body 摘要），与 CLIENT_ORIGINAL 对比 ===
 	s.debugLogGatewaySnapshot("UPSTREAM_FORWARD", req.Header, body, map[string]string{
@@ -5920,20 +6219,7 @@ func defaultAPIKeyBetaHeader(body []byte) string {
 }
 
 func applyClaudeOAuthHeaderDefaults(req *http.Request) {
-	if req == nil {
-		return
-	}
-	if getHeaderRaw(req.Header, "Accept") == "" {
-		setHeaderRaw(req.Header, "Accept", "application/json")
-	}
-	for key, value := range claude.DefaultHeaders {
-		if value == "" {
-			continue
-		}
-		if getHeaderRaw(req.Header, key) == "" {
-			setHeaderRaw(req.Header, resolveWireCasing(key), value)
-		}
-	}
+	applyClaudeCodeHeaderDefaults(req, nil)
 }
 
 func mergeAnthropicBeta(required []string, incoming string) string {
@@ -8387,6 +8673,12 @@ func (s *GatewayService) buildCountTokensRequestAnthropicAPIKeyPassthrough(
 		targetURL = validatedURL + "/v1/messages/count_tokens?beta=true"
 	}
 
+	userAgent := ""
+	if c != nil && c.Request != nil {
+		userAgent = c.Request.Header.Get("User-Agent")
+	}
+	body = ensureSignedClaudeAttributionHeader(body, userAgent, s.cfg)
+
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, targetURL, bytes.NewReader(body))
 	if err != nil {
 		return nil, err
@@ -8417,6 +8709,8 @@ func (s *GatewayService) buildCountTokensRequestAnthropicAPIKeyPassthrough(
 	if req.Header.Get("anthropic-version") == "" {
 		req.Header.Set("anthropic-version", "2023-06-01")
 	}
+	applyClaudeCodeHeaderDefaults(req, s.cfg)
+	syncClaudeCodeSessionHeader(req, body)
 
 	return req, nil
 }
@@ -8473,6 +8767,12 @@ func (s *GatewayService) buildCountTokensRequest(ctx context.Context, c *gin.Con
 		}
 	}
 
+	attributionUA := clientHeaders.Get("User-Agent")
+	if ctEnableFP && ctFingerprint != nil && ctFingerprint.UserAgent != "" {
+		attributionUA = ctFingerprint.UserAgent
+	}
+	body = ensureSignedClaudeAttributionHeader(body, attributionUA, s.cfg)
+
 	req, err := http.NewRequestWithContext(ctx, "POST", targetURL, bytes.NewReader(body))
 	if err != nil {
 		return nil, err
@@ -8508,9 +8808,7 @@ func (s *GatewayService) buildCountTokensRequest(ctx context.Context, c *gin.Con
 	if getHeaderRaw(req.Header, "anthropic-version") == "" {
 		setHeaderRaw(req.Header, "anthropic-version", "2023-06-01")
 	}
-	if tokenType == "oauth" {
-		applyClaudeOAuthHeaderDefaults(req)
-	}
+	applyClaudeCodeHeaderDefaults(req, s.cfg)
 
 	// Build effective drop set for count_tokens: merge static defaults with dynamic beta policy filter rules
 	ctEffectiveDropSet := mergeDropSets(s.getBetaPolicyFilterSet(ctx, c, account))
@@ -8550,13 +8848,7 @@ func (s *GatewayService) buildCountTokensRequest(ctx context.Context, c *gin.Con
 	}
 
 	// 同步 X-Claude-Code-Session-Id 头：取 body 中已处理的 metadata.user_id 的 session_id 覆盖
-	if sessionHeader := getHeaderRaw(req.Header, "X-Claude-Code-Session-Id"); sessionHeader != "" {
-		if uid := gjson.GetBytes(body, "metadata.user_id").String(); uid != "" {
-			if parsed := ParseMetadataUserID(uid); parsed != nil {
-				setHeaderRaw(req.Header, "X-Claude-Code-Session-Id", parsed.SessionID)
-			}
-		}
-	}
+	syncClaudeCodeSessionHeader(req, body)
 
 	if c != nil && tokenType == "oauth" {
 		c.Set(claudeMimicDebugInfoKey, buildClaudeMimicDebugLine(req, body, account, tokenType, mimicClaudeCode))

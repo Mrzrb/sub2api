@@ -326,6 +326,28 @@ gateway:
   # Auto inject anthropic-beta header for API-key accounts when needed (default: off)
   # 需要时自动为 API-key 账户注入 anthropic-beta 头（默认：关闭）
   inject_beta_for_apikey: false
+  # Claude Code attribution / fingerprint mimic options
+  # Claude Code attribution / 指纹模拟配置
+  # Optional attestation token written as cch=<token> in x-anthropic-billing-header
+  # 可选 attestation token，会写入 x-anthropic-billing-header 的 cch=<token>
+  claude_code_attestation_token: ""
+  # Inject cch=00000 placeholder when no attestation token is set (default: false).
+  # The gateway will sign the final serialized request body before sending.
+  # 未设置 attestation token 时是否注入 cch=00000 占位符（默认：false）；
+  # 网关会在发送前按最终序列化请求体动态签名
+  claude_code_attestation_placeholder: false
+  # Optional cc_workload value in x-anthropic-billing-header
+  # 可选 cc_workload 值，会写入 x-anthropic-billing-header
+  claude_code_workload: ""
+  # Optional cc_entrypoint value (default: "cli")
+  # 可选 cc_entrypoint 值（默认："cli"）
+  claude_code_entrypoint: "cli"
+  # Optional extra Claude Code-like headers
+  # 可选额外 Claude Code 风格请求头
+  claude_code_client_app: ""
+  claude_code_additional_protection: false
+  claude_code_remote_container_id: ""
+  claude_code_remote_session_id: ""
   # Allow failover on selected 400 errors (default: off)
   # 允许在特定 400 错误时进行故障转移（默认：关闭）
   failover_on_400: false
